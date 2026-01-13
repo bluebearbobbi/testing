@@ -1,0 +1,108 @@
+### Step 1: Install Required Software on Your MacBook
+- **Docker Desktop**: Download and install from [https://www.docker.com/products/docker-desktop/](https://www.docker.com/products/docker-desktop/). This is essential for running a Linux environment for Yocto, as Yocto is not natively supported on macOS.
+- **Visual Studio Code (VS Code)**: Download and install from [https://code.visualstudio.com/](https://code.visualstudio.com/).
+- **VS Code Extensions**:
+  - Install the "Dev Containers" extension (ID: ms-vscode-remote.remote-containers) for developing inside Docker containers.
+  - Install the "Yocto Project BitBake" extension (ID: yocto-project.yocto-bitbake) for BitBake syntax support, recipe browsing, and tasks.
+
+### Step 2: Set Up a Docker Container for Yocto Development
+Since Yocto requires a Linux host, we'll use a Docker container based on CROPS (CROss PlatformS) images. We'll configure VS Code to open your project inside this container for seamless development.
+
+1. Create a new project folder on your MacBook (e.g., `~/yocto-project`).
+2. Open this folder in VS Code.
+3. Create a `.devcontainer` subfolder in your project root.
+4. Inside `.devcontainer`, create a `devcontainer.json` file with the following content (this uses the CROPS Poky container for Ubuntu 22.04):
+   ```
+   {
+     "name": "Yocto Poky Container",
+     "image": "crops/poky:ubuntu-22.04",
+     "runArgs": ["--user=pokyuser"],
+     "containerUser": "pokyuser",
+     "remoteUser": "pokyuser",
+     "features": {},
+     "postCreateCommand": "sudo apt update && sudo apt install -y git curl unzip openjdk-11-jdk"  // Install extras like Git, Java for Detect
+   }
+   ```
+   - This pulls the `crops/poky:ubuntu-22.04` image, which includes Yocto prerequisites.
+   - The `postCreateCommand` installs Git (for cloning), Curl/Unzip (for downloading Detect), and Java (required for Black Duck Detect).
+
+5. In VS Code, press `Ctrl+Shift+P` (Command Palette) and run **Dev Containers: Reopen in Container**. VS Code will build and connect to the container. Your project files are mounted inside the container at `/workspace`.
+
+### Step 3: Create a Simple Yocto/BitBake Project Inside the Container
+Once inside the container (VS Code will show "Dev Container" in the bottom-left status bar), set up a basic Yocto project using Poky (the reference distribution).
+
+1. In the VS Code terminal (Terminal > New Terminal), clone Poky:
+   ```
+   git clone https://git.yoctoproject.org/poky -b scarthgap  // Use 'scarthgap' or latest stable branch
+   cd poky
+   ```
+
+2. Initialize the build environment:
+   ```
+   source oe-init-build-env ../build  // Creates a 'build' directory outside 'poky'
+   ```
+   - This sets up environment variables for BitBake.
+
+3. (Optional) Edit `build/conf/local.conf` to customize (e.g., set `MACHINE ?= "qemuarm64"` for an ARM64 emulator target). Use VS Code's file explorer to open and edit files.
+
+4. Build a minimal image to generate dependencies:
+   ```
+   bitbake core-image-minimal
+   ```
+   - This builds a basic Linux image and populates the dependency graph. It may take hours on first run due to downloads and compilation.
+   - Direct dependencies are those explicitly required by recipes; transitive ones are indirect (e.g., deps of deps). BitBake handles both in its graph.
+
+### Step 4: Configure VS Code for Yocto/BitBake Development
+With the project open in the container:
+
+1. Open VS Code Settings (`Ctrl+,`) and go to **Extensions > Yocto Project BitBake**.
+2. Add these to your workspace `settings.json` (via the JSON editor):
+   ```
+   {
+     "bitbake.pathToBuildFolder": "${workspaceFolder}/build",
+     "bitbake.pathToEnvScript": "${workspaceFolder}/poky/oe-init-build-env",
+     "bitbake.pathToBitbakeFolder": "${workspaceFolder}/poky/bitbake",
+     "bitbake.commandWrapper": ""  // Leave empty unless using additional wrappers
+   }
+   ```
+   - This points the extension to your build setup.
+
+3. Usage tips:
+   - Open a `.bb` recipe file (e.g., in `poky/meta/recipes-core`). Use `Ctrl+Space` for autocompletion (e.g., variables like `SRC_URI`).
+   - Hover over symbols for definitions or `Ctrl+Click` to navigate.
+   - In the left sidebar, open the **Recipes** view to browse and right-click recipes for tasks like `bitbake <recipe>`.
+   - Run BitBake tasks: `Ctrl+Shift+P` > **Tasks: Run Task** > Select a BitBake task (e.g., build your image).
+   - For errors, check the **Problems** panel.
+
+### Step 5: Install and Run Black Duck Detect to Scan the Project
+Black Duck Detect uses a BitBake detector to scan Yocto projects, building a dependency graph that includes both direct and transitive dependencies. It analyzes recipes and layers for open-source components. Note: It may miss custom/non-standard layers; for full coverage, consider supplementary tools like the `bd_scan_yocto_via_sbom` script from Synopsys.
+
+1. Download Synopsys Detect inside the container terminal:
+   ```
+   curl -O https://detect.synopsys.com/detect.sh
+   chmod +x detect.sh
+   ```
+
+2. Ensure you've sourced the environment (if not already):
+   ```
+   cd ${workspaceFolder}/poky  // Change to poky root
+   source oe-init-build-env ../build
+   ```
+
+3. Run the scan (replace `core-image-minimal` with your target recipe if different):
+   ```
+   ./detect.sh --blackduck.url=<your-blackduck-server-url> --blackduck.api.token=<your-api-token> --detect.tools=DETECTOR --detect.detector.search.depth=0 --detect.bitbake.package.names=core-image-minimal --detect.bitbake.dependency.types.excluded=BUILD
+   ```
+   - `--blackduck.url` and `--blackduck.api.token`: Get these from your Black Duck instance (requires a Synopsys account/license).
+   - `--detect.bitbake.package.names`: Specifies the target image/recipe to scan.
+   - `--detect.bitbake.dependency.types.excluded=BUILD`: Excludes build-time dependencies (focus on runtime deps).
+   - This scans the dependency graph, uploading results to Black Duck. Direct deps are top-level; transitive are deeper in the graph—Detect reports both in the BOM (Bill of Materials).
+
+4. View results in your Black Duck dashboard (e.g., components, vulnerabilities).
+
+### Additional Notes
+- **Performance**: Building Yocto is resource-intensive. Allocate more CPU/RAM to Docker Desktop (Preferences > Resources).
+- **Dependencies**: The minimal image includes basic packages; add more recipes (e.g., via `IMAGE_INSTALL += "package"`) in `local.conf` for complex deps.
+- **Troubleshooting**: If Detect misses deps, run `bitbake -g core-image-minimal` to generate `pn-depends.dot` for manual review.
+- **Updates**: Use latest Yocto branch (e.g., `scarthgap`) and Detect version for better support.
+- This setup ensures you work in VS Code on your MacBook while the heavy lifting happens in the container.
