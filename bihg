@@ -1,0 +1,120 @@
+To create a Yocto/BitBake project that can be scanned with Black Duck Detect (now known as Synopsys Detect), you'll need a basic setup that builds an image or package with dependencies. Yocto inherently handles direct dependencies (explicitly required packages/recipes) and transitive dependencies (dependencies of those dependencies, resolved recursively during the build). Black Duck Detect's BitBake detector can scan this by building a dependency graph from your project's build environment.
+
+Detect supports Yocto versions 2.0–3.0 natively via its BitBake detector, which sources your build setup and runs commands like `bitbake -g` to extract the full dependency tree (including direct and transitive). However, it has limitations: it primarily detects standard OpenEmbedded recipes and may miss custom layers, modified recipes, kernel specifics, or downloaded sources. For more comprehensive scans (e.g., including signature scanning of packages and better handling of custom components), use the open-source utility `bd_scan_yocto_via_sbom` from Synopsys, which generates an SPDX Software Bill of Materials (SBOM) from build artifacts and integrates with Detect.
+
+Below are step-by-step instructions for a minimal Yocto project using Poky (the reference distribution). This example builds a simple "hello world" recipe with dependencies on standard libraries (e.g., glibc as transitive), then scans it. Assume you have a Linux host (e.g., Ubuntu) with prerequisites like git, Python 3, and build tools installed. You'll also need Black Duck access (URL and API token) for scans.
+
+### Step 1: Set Up the Yocto Environment
+1. Clone Poky (use a recent branch like `kirkstone` for stability; adjust for your needs):
+   ```
+   git clone -b kirkstone git://git.yoctoproject.org/poky.git
+   cd poky
+   ```
+
+2. Initialize the build environment:
+   ```
+   source oe-init-build-env build
+   ```
+   This creates a `build` directory with `conf/local.conf` and `conf/bblayers.conf`.
+
+3. (Optional) Edit `build/conf/local.conf` to customize:
+   - Add `MACHINE ?= "qemuarm"` (or your target hardware).
+   - Enable SBOM generation for better scans: Add `INHERIT += "create-spdx"`.
+   - To include license manifests (useful for scans): Ensure `LICENSE_FLAGS_ACCEPTED` is set if needed.
+
+### Step 2: Create a Custom Layer and Recipe with Dependencies
+To demonstrate direct and transitive dependencies, create a custom layer with a simple "hello world" C program recipe. This directly depends on `bash` (for scripting) and transitively pulls in things like `glibc` and build tools.
+
+1. Create a custom layer:
+   ```
+   bitbake-layers create-layer ../meta-mylayer
+   bitbake-layers add-layer ../meta-mylayer
+   ```
+
+2. Create a recipe file in the layer: `../meta-mylayer/recipes-example/hello/hello_1.0.bb`
+   ```
+   SUMMARY = "Simple hello world program"
+   LICENSE = "MIT"
+   LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+
+   DEPENDS = "bash"  # Direct dependency example
+
+   SRC_URI = "file://hello.c"
+
+   do_compile() {
+       ${CC} ${CFLAGS} ${LDFLAGS} ${WORKDIR}/hello.c -o ${WORKDIR}/hello
+   }
+
+   do_install() {
+       install -d ${D}${bindir}
+       install -m 0755 ${WORKDIR}/hello ${D}${bindir}
+   }
+   ```
+
+3. Add the source file: `../meta-mylayer/recipes-example/hello/hello.c`
+   ```
+   #include <stdio.h>
+
+   int main() {
+       printf("Hello, Yocto!\n");
+       return 0;
+   }
+   ```
+
+This recipe directly depends on `bash` (you could add more like `zlib` for compression). Transitive dependencies include core build chain elements (e.g., `binutils`, `gcc` dependencies).
+
+### Step 3: Build the Project
+1. Build the recipe (this resolves and builds all direct/transitive dependencies):
+   ```
+   bitbake hello
+   ```
+   - Output goes to `build/tmp/deploy/`.
+   - Check dependencies: Run `bitbake -g hello` to generate `pn-buildlist`, `task-depends.dot`, etc., showing the graph (direct: bash; transitive: glibc, etc.).
+
+2. (Optional) Build an image including your recipe for a full system scan:
+   - Add to `build/conf/local.conf`: `IMAGE_INSTALL:append = " hello"`.
+   - Build: `bitbake core-image-minimal`.
+   - This creates an image with your package and its deps in `build/tmp/deploy/images/`.
+
+Yocto generates artifacts like `license.manifest` (all built recipes, including transitive) and `image_license.manifest` (runtime packages in the image).
+
+### Step 4: Scan with Black Duck Detect
+1. Download and set up Detect (requires Java 11+):
+   - Get the JAR: `wget https://detect.synopsys.com/detect/9/detect9.sh` (check latest version at detect.synopsys.com).
+   - Make executable: `chmod +x detect9.sh`.
+
+2. Run a basic scan from the Yocto source dir (e.g., `poky/`):
+   ```
+   ./detect9.sh --blackduck.url=https://your-blackduck-url --blackduck.api.token=YOUR_API_TOKEN --detect.project.name="MyYoctoProject" --detect.project.version.name="v1.0" --detect.detector.search.depth=10
+   ```
+   - Detect auto-detects BitBake if `oe-init-build-env` is present.
+   - It sources the env, runs `bitbake -g` on your target (e.g., `core-image-minimal`), and builds a dependency graph with direct and transitive deps.
+   - Output: Uploads a BOM (Bill of Materials) to Black Duck, showing components, licenses, and vulnerabilities.
+   - Flags: Use `--detect.bitbake.build.env.script.path=build/oe-init-build-env` if needed; `--detect.bitbake.target=hello` for specific recipe.
+
+3. View results in Black Duck: Log in to your instance, check the project for the dependency tree (direct deps at top level, transitive nested).
+
+### Enhanced Scanning with `bd_scan_yocto_via_sbom` (Recommended for Comprehensive Coverage)
+If the basic Detect scan misses custom/transitive elements:
+1. Install the utility:
+   ```
+   pip install bd-scan-yocto
+   ```
+
+2. Run after building your project (from Yocto build dir):
+   ```
+   bd-scan-yocto-via-sbom --blackduck_url https://your-blackduck-url --blackduck_api_token YOUR_API_TOKEN -p MyYoctoProject -v v1.0 -t core-image-minimal --modes OE_RECIPES,SIG_SCAN,IMAGE_MANIFEST,CVE_PATCHES --detect_jar_path /path/to/synopsys-detect-latest.jar
+   ```
+   - `-t`: Your build target (e.g., `hello` or `core-image-minimal`).
+   - `--modes`: Enables OE recipe matching, signature scanning (for unmatched transitive deps), image manifest (runtime deps), and CVE patching.
+   - It generates an SPDX SBOM from manifests (capturing full dep tree), scans unmatched packages with Detect, and uploads to Black Duck.
+   - Handles transitive deps deeply, including kernel vulns and custom components.
+
+### Tips and Limitations
+- **Dependencies in Scans**: The dependency graph/SBOM includes direct (e.g., your recipe's `DEPENDS`) and transitive (resolved by BitBake). Use `bitbake-dumpsig` or `bitbake -g` to verify locally.
+- **Common Issues**: Ensure your build dir is inside the source dir for Detect to find it. For large projects, increase search depth or use `--detect.wait.for.results=true`.
+- **Testing**: Start with a clean build (`bitbake -c cleanall hello`). For transitive depth, add nested deps (e.g., a recipe depending on `curl`, which pulls `openssl`).
+- **Alternatives**: If SBOM-focused, Yocto's built-in `create-spdx` generates JSON SBOMs importable to Black Duck manually.
+- For production, integrate into CI (e.g., Jenkins) and monitor for updates to Detect/Yocto.
+
+If you encounter errors or need tweaks for a specific Yocto version/hardware, provide more details!
